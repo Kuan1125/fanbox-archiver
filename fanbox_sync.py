@@ -13,7 +13,7 @@ Usage / 用法:
 See README.md / 詳細說明請見 README.zh-TW.md
 """
 
-__version__ = "1.1.0"
+__version__ = "1.3.0"
 
 import argparse
 import json
@@ -84,13 +84,17 @@ MESSAGES = {
     "browser_fail": {"zh": "⚠ 讀取 {name} 的 cookie 失敗: {err}",
                      "en": "⚠ Failed to read cookies from {name}: {err}"},
     "browser_hint": {"zh": "  提示：Windows 上請先完全關閉該瀏覽器再執行；新版 Chrome/Edge 的加密"
-                           "可能讓讀取失敗，可改用 --browser firefox 或 --browser file",
+                           "可能讓讀取失敗，可改用 Firefox，或手動輸入 cookie（指令列：--browser firefox / --browser file）",
                      "en": "  Tip: on Windows, fully close the browser first. Newer Chrome/Edge "
-                           "encryption may block reading; try --browser firefox or --browser file"},
+                           "encryption may block reading; use Firefox or enter the cookie manually "
+                           "(CLI: --browser firefox / --browser file)"},
     "browser_ok": {"zh": "已從 {name} 讀取登入 cookie", "en": "Loaded login cookie from {name}"},
     "browser_none": {"zh": "⚠ 在 {name} 裡找不到 FANBOXSESSID，請確認有在這個瀏覽器登入 FANBOX",
                      "en": "⚠ FANBOXSESSID not found in {name}; make sure you're logged in to "
                            "FANBOX in that browser"},
+    "browser_encrypted": {"zh": "⚠ 在 {name} 找到 FANBOXSESSID，但無法解密（新版瀏覽器的加密保護）",
+                          "en": "⚠ Found FANBOXSESSID in {name} but couldn't decrypt it "
+                                "(newer browser encryption)"},
     "fallback_file": {"zh": "改用環境變數 / fanbox_cookie.txt 的 cookie",
                       "en": "Using cookie from environment variable / fanbox_cookie.txt instead"},
     "no_cookie": {"zh": "⚠ 沒有取得 FANBOXSESSID，只能抓到公開內容。",
@@ -114,6 +118,16 @@ MESSAGES = {
     "done": {"zh": "完成：下載/更新 {n} 篇，無權限 {s} 篇。存放於 {d}",
              "en": "Done: {n} post(s) downloaded/updated, {s} without access. Saved to {d}"},
     "error": {"zh": "錯誤 ({c}): {err}", "en": "Error ({c}): {err}"},
+    "pages_built": {"zh": "已產生離線頁面：{d}", "en": "Offline pages built: {d}"},
+    "pages_error": {"zh": "⚠ 產生離線頁面失敗: {err}", "en": "⚠ Failed to build offline pages: {err}"},
+    "h_rebuild": {"zh": "只用已下載的資料重新產生 HTML 頁面（不連線）",
+                  "en": "Rebuild the HTML pages from downloaded data only (no network)"},
+    "rebuilt": {"zh": "{c}：重新產生了 {n} 篇貼文的頁面 → {d}",
+                "en": "{c}: rebuilt pages for {n} post(s) → {d}"},
+    "post_error": {"zh": "  ✗ 貼文 {pid} 處理失敗，先跳過（下次會再試）: {err}",
+                   "en": "  ✗ Post {pid} failed, skipping (will retry next run): {err}"},
+    "post_fail_count": {"zh": "⚠ 有 {n} 篇貼文失敗，下次執行會重試。",
+                        "en": "⚠ {n} post(s) failed and will be retried next run."},
     "wait": {"zh": "{m} 分鐘後再檢查…（Ctrl+C 結束）",
              "en": "Checking again in {m} minute(s)… (Ctrl+C to quit)"},
     # --- post.md ---
@@ -155,8 +169,24 @@ def T(key: str, **kw) -> str:
     return msg.format(**kw) if kw else msg
 
 
+LOG_HANDLER = None  # GUI can set this to receive log lines instead of print
+
+
+def set_lang(lang: str) -> None:
+    global LANG
+    LANG = lang if lang in ("zh", "en") else detect_lang()
+
+
+class Stopped(Exception):
+    """Raised when the user asks to stop (GUI)."""
+
+
 def log(msg: str) -> None:
-    print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}", flush=True)
+    line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}"
+    if LOG_HANDLER:
+        LOG_HANDLER(line)
+    else:
+        print(line, flush=True)
 
 
 def safe_name(name: str, max_len: int = 80) -> str:
@@ -190,12 +220,20 @@ def cookie_from_browser(browser: str, cookie_db: str = None) -> str:
                 if name in ("chrome", "edge", "brave"):
                     log(T("browser_hint"))
             continue
+        found_empty = False
         for c in jar:
-            if c.name == "FANBOXSESSID" and c.value:
-                log(T("browser_ok", name=name))
-                return c.value
+            if c.name == "FANBOXSESSID":
+                if c.value:
+                    log(T("browser_ok", name=name))
+                    return c.value
+                found_empty = True  # cookie exists but couldn't be decrypted
         if browser != "auto":
-            log(T("browser_none", name=name))
+            if found_empty:
+                log(T("browser_encrypted", name=name))
+            else:
+                log(T("browser_none", name=name))
+            if name in ("chrome", "edge", "brave", "opera", "vivaldi", "chromium"):
+                log(T("browser_hint"))
     return ""
 
 
@@ -237,7 +275,7 @@ class Fanbox:
             self.s.cookies.set("FANBOXSESSID", sessid, domain=".fanbox.cc")
 
     def api(self, url: str, params=None):
-        for attempt in range(4):
+        for attempt in range(3):
             time.sleep(REQUEST_DELAY)
             try:
                 r = self.s.get(url, params=params, timeout=30, **_IMPERSONATE)
@@ -257,15 +295,24 @@ class Fanbox:
         raise RuntimeError(T("retry_fail", url=url))
 
     def page_urls(self, creator: str):
-        return self.api(f"{API}/post.paginateCreator", {"creatorId": creator})
+        body = self.api(f"{API}/post.paginateCreator", {"creatorId": creator})
+        # API has returned both a plain list and {"pageUrls": [...]}
+        if isinstance(body, dict):
+            body = body.get("pageUrls") or body.get("items") or []
+        return [u for u in body if isinstance(u, str) and u.startswith("http")]
 
     def list_page(self, url: str):
         body = self.api(url)
-        # newer API returns a list, older one returns {"items": [...]}
-        return body if isinstance(body, list) else body.get("items", [])
+        # API has returned both a plain list and {"items": [...]}
+        if isinstance(body, dict):
+            body = body.get("items") or body.get("posts") or []
+        return [p for p in body if isinstance(p, dict) and "id" in p]
 
     def post_info(self, post_id: str):
-        return self.api(f"{API}/post.info", {"postId": post_id})
+        body = self.api(f"{API}/post.info", {"postId": post_id})
+        if isinstance(body, dict) and "id" not in body and isinstance(body.get("post"), dict):
+            body = body["post"]  # tolerate a wrapped response
+        return body if isinstance(body, dict) else {}
 
     def download(self, url: str, dest: Path) -> bool:
         if dest.exists() and dest.stat().st_size > 0:
@@ -293,13 +340,40 @@ class Fanbox:
 # ---------------------------------------------------------------------------
 # Saving posts
 # ---------------------------------------------------------------------------
-def collect_assets(post: dict):
-    """Return (markdown text, [(url, filename), ...])"""
+def _url_name(url: str) -> str:
+    """Last path segment of a URL, without query string."""
+    return (url or "").split("?")[0].rstrip("/").rsplit("/", 1)[-1] or "file"
+
+
+def _image(im: dict):
+    url = im.get("originalUrl") or im.get("url") or im.get("thumbnailUrl")
+    if not url:
+        return None, None
+    ext = im.get("extension") or _url_name(url).rsplit(".", 1)[-1]
+    name = f"{im['id']}.{ext}" if im.get("id") else _url_name(url)
+    return url, name
+
+
+def _file(fi: dict):
+    url = fi.get("url")
+    if not url:
+        return None, None
+    if fi.get("name"):
+        name = f"{fi['name']}.{fi['extension']}" if fi.get("extension") else fi["name"]
+    else:
+        name = _url_name(url)
+    return url, name
+
+
+def collect_blocks(post: dict):
+    """Turn a post into structured blocks.
+    Returns (blocks, assets, cover_filename). assets = [(url, filename), ...]
+    Filenames are deterministic, so pages can be rebuilt later from post.json alone."""
     body = post.get("body") or {}
     ptype = post.get("type")
-    md, assets = [], []
+    blocks, assets = [], []
     n = 0
-    att = T("md_attachment")
+    cover = None
 
     def add(url, name):
         nonlocal n
@@ -309,61 +383,105 @@ def collect_assets(post: dict):
         return fname
 
     if post.get("coverImageUrl"):
-        ext = post["coverImageUrl"].rsplit(".", 1)[-1].split("?")[0]
-        assets.append((post["coverImageUrl"], f"000_cover.{ext}"))
+        ext = _url_name(post["coverImageUrl"]).rsplit(".", 1)[-1] or "jpg"
+        cover = f"000_cover.{ext}"
+        assets.append((post["coverImageUrl"], cover))
+
+    def add_image(im):
+        url, name = _image(im)
+        if url:
+            blocks.append({"k": "img", "file": add(url, name)})
+
+    def add_file(fi):
+        url, name = _file(fi)
+        if url:
+            blocks.append({"k": "file", "file": add(url, name), "name": name, "size": fi.get("size")})
 
     if ptype == "article":
-        imgs, files = body.get("imageMap", {}), body.get("fileMap", {})
-        embeds, url_embeds = body.get("embedMap", {}), body.get("urlEmbedMap", {})
-        for b in body.get("blocks", []):
+        imgs, files = body.get("imageMap") or {}, body.get("fileMap") or {}
+        embeds, url_embeds = body.get("embedMap") or {}, body.get("urlEmbedMap") or {}
+        for b in body.get("blocks") or []:
             t = b.get("type")
             if t == "p":
-                md.append(b.get("text", ""))
+                blocks.append({"k": "p", "text": b.get("text", ""),
+                               "styles": b.get("styles"), "links": b.get("links")})
             elif t == "header":
-                md.append(f"## {b.get('text', '')}")
+                blocks.append({"k": "h", "text": b.get("text", "")})
             elif t == "image" and b.get("imageId") in imgs:
-                im = imgs[b["imageId"]]
-                fn = add(im["originalUrl"], f"{im['id']}.{im['extension']}")
-                md.append(f"![]({fn})")
+                add_image(imgs[b["imageId"]])
             elif t == "file" and b.get("fileId") in files:
-                fi = files[b["fileId"]]
-                fn = add(fi["url"], f"{fi['name']}.{fi['extension']}")
-                md.append(f"[{att}: {fn}]({fn})")
+                add_file(files[b["fileId"]])
             elif t == "embed" and b.get("embedId") in embeds:
-                md.append(f"[embed] {json.dumps(embeds[b['embedId']], ensure_ascii=False)}")
+                e = embeds[b["embedId"]]
+                blocks.append({"k": "embed", "provider": e.get("serviceProvider"),
+                               "cid": e.get("contentId") or e.get("id")})
             elif t == "url_embed" and b.get("urlEmbedId") in url_embeds:
                 ue = url_embeds[b["urlEmbedId"]]
-                md.append(f"[link] {ue.get('url') or ue.get('html', '')}")
+                info = ue.get("postInfo") or {}
+                url = ue.get("url")
+                if not url and info.get("id"):
+                    url = f"https://www.fanbox.cc/@{info.get('creatorId')}/posts/{info['id']}"
+                if not url and ue.get("html"):
+                    m = re.search(r'src="([^"]+)"', ue["html"])
+                    url = m.group(1) if m else None
+                if url:
+                    blocks.append({"k": "link", "url": url, "host": ue.get("host"),
+                                   "title": info.get("title")})
     else:
-        if body.get("text"):
-            md.append(body["text"])
-        for im in body.get("images", []) or []:
-            fn = add(im["originalUrl"], f"{im['id']}.{im['extension']}")
-            md.append(f"![]({fn})")
-        for fi in body.get("files", []) or []:
-            fn = add(fi["url"], f"{fi['name']}.{fi['extension']}")
-            md.append(f"[{att}: {fn}]({fn})")
+        # FANBOX shows images / files / video first, then the text
+        for im in body.get("images") or []:
+            add_image(im)
+        for fi in body.get("files") or []:
+            add_file(fi)
         if body.get("video"):
             v = body["video"]
-            md.append(f"[video] {v.get('serviceProvider')}: {v.get('videoId')}")
+            blocks.append({"k": "embed", "provider": v.get("serviceProvider"), "cid": v.get("videoId")})
+        if body.get("text"):
+            blocks.append({"k": "text", "text": body["text"]})
 
-    return "\n\n".join(md), assets
+    return blocks, assets, cover
 
 
-def save_post(fb: Fanbox, post: dict, out_dir: Path) -> bool:
+def blocks_to_markdown(post: dict, pid: str, blocks, cover) -> str:
+    att = T("md_attachment")
+    lines = [f"# {post.get('title') or ''}", "",
+             f"- {T('md_published')}: {post.get('publishedDatetime')}",
+             f"- {T('md_updated')}: {post.get('updatedDatetime')}",
+             f"- {T('md_fee')}: ¥{post.get('feeRequired')}",
+             f"- {T('md_url')}: https://www.fanbox.cc/@{post.get('creatorId')}/posts/{pid}", ""]
+    if cover:
+        lines += [f"![]({cover})", ""]
+    for b in blocks:
+        k = b["k"]
+        if k in ("p", "text"):
+            lines.append(b.get("text") or "")
+        elif k == "h":
+            lines.append(f"## {b.get('text')}")
+        elif k == "img":
+            lines.append(f"![]({b['file']})")
+        elif k == "file":
+            lines.append(f"[{att}: {b['file']}]({b['file']})")
+        elif k == "embed":
+            lines.append(f"[{b.get('provider')}] {b.get('cid')}")
+        elif k == "link":
+            lines.append(f"[link] {b.get('url')}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def save_post(fb: Fanbox, post: dict, out_dir: Path, pid: str) -> bool:
     date = (post.get("publishedDatetime") or "")[:10]
-    folder = out_dir / f"{date}_{post['id']}_{safe_name(post.get('title', ''), 50)}"
+    # reuse an existing folder for this post (title may have changed)
+    existing = [d for d in out_dir.glob(f"*_{pid}_*") if d.is_dir()]
+    folder = existing[0] if existing else \
+        out_dir / f"{date}_{pid}_{safe_name(post.get('title') or '', 50)}"
     folder.mkdir(parents=True, exist_ok=True)
-
-    text, assets = collect_assets(post)
-    header = (f"# {post.get('title', '')}\n\n"
-              f"- {T('md_published')}: {post.get('publishedDatetime')}\n"
-              f"- {T('md_updated')}: {post.get('updatedDatetime')}\n"
-              f"- {T('md_fee')}: ¥{post.get('feeRequired')}\n"
-              f"- {T('md_url')}: https://www.fanbox.cc/@{post.get('creatorId')}/posts/{post['id']}\n\n")
-    (folder / "post.md").write_text(header + text, encoding="utf-8")
+    # save raw data first, so there's something to inspect even if parsing fails
     (folder / "post.json").write_text(json.dumps(post, ensure_ascii=False, indent=2),
                                       encoding="utf-8")
+
+    blocks, assets, cover = collect_blocks(post)
+    (folder / "post.md").write_text(blocks_to_markdown(post, pid, blocks, cover), encoding="utf-8")
 
     ok = True
     for url, fname in assets:
@@ -372,6 +490,84 @@ def save_post(fb: Fanbox, post: dict, out_dir: Path) -> bool:
         else:
             ok = False
     return ok
+
+
+# ---------------------------------------------------------------------------
+# Offline pages
+# ---------------------------------------------------------------------------
+def build_site(out_dir: Path, creator: str = None) -> int:
+    """(Re)build post.html for every downloaded post, plus index.html.
+    Works offline from post.json files. Returns number of post pages written."""
+    import fanbox_html as H
+
+    out_dir = Path(out_dir)
+    if not out_dir.is_dir():
+        return 0
+    creator = creator or out_dir.name.replace("fanbox_", "", 1)
+    state = load_state(out_dir / STATE_FILE)
+
+    posts = []  # (sort_key, pid, folder, post)
+    for d in out_dir.iterdir():
+        pj = d / "post.json"
+        if not (d.is_dir() and pj.exists()):
+            continue
+        try:
+            post = json.loads(pj.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        parts = d.name.split("_", 2)
+        pid = str(post.get("id") or (parts[1] if len(parts) > 1 else d.name))
+        posts.append((post.get("publishedDatetime") or d.name, pid, d, post))
+    posts.sort(key=lambda x: x[0], reverse=True)
+
+    creator_name = creator
+    for _, _, _, post in posts:
+        name = (post.get("user") or {}).get("name")
+        if name:
+            creator_name = name
+            break
+
+    items = []
+    have = {pid for _, pid, _, _ in posts}
+    for i, (key, pid, folder, post) in enumerate(posts):
+        blocks, _, cover = collect_blocks(post)
+        newer = posts[i - 1] if i > 0 else None
+        older = posts[i + 1] if i + 1 < len(posts) else None
+
+        def nav(x):
+            if not x:
+                return None
+            return (f"../{quote_path(x[2].name)}/post.html", x[3].get("title") or x[1])
+
+        page = H.render_post(post, pid, blocks, cover, folder, LANG, creator_name, nav(newer), nav(older))
+        (folder / "post.html").write_text(page, encoding="utf-8")
+
+        thumb = cover if cover and (folder / cover).exists() else next(
+            (b["file"] for b in blocks if b["k"] == "img" and (folder / b["file"]).exists()), None)
+        items.append({"href": f"{quote_path(folder.name)}/post.html",
+                      "title": post.get("title") or pid,
+                      "date": H.fmt_date(post.get("publishedDatetime"))[:10],
+                      "sort": key, "fee": post.get("feeRequired"), "tags": post.get("tags"),
+                      "thumb": f"{quote_path(folder.name)}/{quote_path(thumb)}" if thumb else None})
+
+    # posts we couldn't access: show as locked cards linking to FANBOX
+    for pid, rec in state.items():
+        if rec.get("restricted") and pid not in have:
+            items.append({"href": f"https://www.fanbox.cc/@{creator}/posts/{pid}",
+                          "title": rec.get("title") or pid,
+                          "date": (rec.get("published") or "")[:10],
+                          "sort": rec.get("published") or "", "fee": rec.get("fee"),
+                          "tags": [], "thumb": None, "locked": True})
+    items.sort(key=lambda x: x["sort"], reverse=True)
+
+    (out_dir / "index.html").write_text(H.render_index(creator, creator_name, items, LANG),
+                                        encoding="utf-8")
+    return len(posts)
+
+
+def quote_path(name: str) -> str:
+    from urllib.parse import quote
+    return quote(name)
 
 
 # ---------------------------------------------------------------------------
@@ -398,45 +594,75 @@ def save_state(path: Path, state: dict) -> None:
     tmp.replace(path)
 
 
-def sync(fb: Fanbox, creator: str, out_dir: Path, full: bool) -> None:
+def sync(fb: Fanbox, creator: str, out_dir: Path, full: bool, stop_event=None) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     state_path = out_dir / STATE_FILE
     state = load_state(state_path)
-    new_count = skipped = 0
+    counts = {"new": 0, "skipped": 0, "failed": 0}
+
+    def check_stop():
+        if stop_event is not None and stop_event.is_set():
+            raise Stopped()
 
     log(T("checking", c=creator))
+    try:
+        _sync_pages(fb, creator, out_dir, full, state, state_path, check_stop, counts)
+    finally:
+        try:
+            build_site(out_dir, creator)
+            log(T("pages_built", d=(out_dir / "index.html").resolve()))
+        except Exception as e:
+            log(T("pages_error", err=f"{type(e).__name__}: {e}"))
+    new_count, skipped, failed_posts = counts["new"], counts["skipped"], counts["failed"]
+
+    log(T("done", n=new_count, s=skipped, d=out_dir.resolve()))
+    if failed_posts:
+        log(T("post_fail_count", n=failed_posts))
+
+
+def _sync_pages(fb, creator, out_dir, full, state, state_path, check_stop, counts):
     for page_url in fb.page_urls(creator):
+        check_stop()
         items = fb.list_page(page_url)
         page_all_known = True
         for item in items:
+            check_stop()
             pid, upd = str(item["id"]), item.get("updatedDatetime")
             rec = state.get(pid)
-            if rec and rec.get("updated") == upd and rec.get("complete"):
-                continue
+            if rec and rec.get("updated") == upd and (
+                    rec.get("complete") or (rec.get("restricted") and item.get("isRestricted"))):
+                continue  # already saved, or still locked and unchanged
             page_all_known = False
 
             if item.get("isRestricted"):
                 if not rec or rec.get("updated") != upd:
                     log(T("restricted", t=item.get("title"), fee=item.get("feeRequired")))
                     state[pid] = {"title": item.get("title"), "updated": upd,
+                                  "published": item.get("publishedDatetime"),
+                                  "fee": item.get("feeRequired"),
                                   "restricted": True, "complete": False}
                     save_state(state_path, state)
-                skipped += 1
+                counts["skipped"] += 1
                 continue
 
             tag = T("tag_upd") if rec else T("tag_new")
             log(f"  ▶ {tag}: {item.get('title')} ({pid})")
-            post = fb.post_info(pid)
-            ok = save_post(fb, post, out_dir)
-            state[pid] = {"title": post.get("title"), "updated": post.get("updatedDatetime"),
+            try:
+                post = fb.post_info(pid)
+                ok = save_post(fb, post, out_dir, pid)
+            except Stopped:
+                raise
+            except Exception as e:
+                log(T("post_error", pid=pid, err=f"{type(e).__name__}: {e}"))
+                counts["failed"] += 1
+                continue  # not marked complete -> retried next run
+            state[pid] = {"title": post.get("title"), "updated": post.get("updatedDatetime") or upd,
                           "complete": ok, "saved_at": datetime.now().isoformat(timespec="seconds")}
             save_state(state_path, state)
-            new_count += 1
+            counts["new"] += 1
 
         if page_all_known and not full:
             break  # everything on this page is already saved; older pages can be skipped
-
-    log(T("done", n=new_count, s=skipped, d=out_dir.resolve()))
 
 
 def main():
@@ -454,6 +680,7 @@ def main():
     ap.add_argument("--cookie-db", default=None, help=T("h_cookie_db"))
     ap.add_argument("--lang", default=os.environ.get("FANBOX_LANG", "auto"),
                     choices=LANGS, help=T("h_lang"))
+    ap.add_argument("--rebuild-pages", action="store_true", help=T("h_rebuild"))
     ap.add_argument("--version", action="version", version=f"fanbox-sync {__version__}")
     args = ap.parse_args()
 
@@ -462,6 +689,13 @@ def main():
     if not creators:
         ap.error(T("err_no_creator"))
     base_dir = Path(args.out) if args.out else script_dir
+
+    if args.rebuild_pages:
+        for c in creators:
+            d = base_dir / f"fanbox_{c}"
+            n = build_site(d, c)
+            log(T("rebuilt", c=c, n=n, d=(d / "index.html").resolve()))
+        return
 
     while True:
         # re-read every round so a fresh browser login is picked up automatically
@@ -474,7 +708,7 @@ def main():
             try:
                 sync(fb, creator, base_dir / f"fanbox_{creator}", args.full)
             except Exception as e:
-                log(T("error", c=creator, err=e))
+                log(T("error", c=creator, err=f"{type(e).__name__}: {e}"))
                 failed = True
         if not args.watch:
             sys.exit(1 if failed else 0)

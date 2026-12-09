@@ -7,6 +7,7 @@ Automatically detect new and updated posts from [pixivFANBOX](https://www.fanbox
 - Detects new posts, and older posts the creator has edited since you last downloaded them
 - Downloads cover images, images and attachments, and saves the post text as Markdown (images inline, in the original order) plus the raw JSON
 - Uses your browser's login session directly: no manual cookie copying, and the cookie is never written to a file
+- Builds **offline web pages** laid out like the posts on FANBOX, plus a searchable list of all posts
 - Supports multiple creators, scheduled checks, and resuming after interruptions
 
 > ⚠️ This tool can only download content your account can already view (public posts, or tiers you currently support).
@@ -22,7 +23,26 @@ cd fanbox-sync
 pip install -r requirements.txt
 ```
 
-## Usage
+## Desktop app (GUI)
+
+Prefer not to use the command line? Open the small window app:
+
+- **Windows:** double-click `start_gui.bat`
+- **Any OS:** `python fanbox_gui.py`
+
+In the window you can:
+
+- Enter one or more creators (IDs or URLs)
+- Pick the download folder
+- Choose where the login comes from: Chrome / Edge / Firefox / … or **enter your `FANBOXSESSID` manually** (hidden by default, with an optional "Remember" box)
+- Turn on full scan, set an auto-check interval, and switch between 繁體中文 / English
+- Start / stop, open the download folder, **view the backup pages**, rebuild pages, and watch the live log
+
+Your choices are saved to `settings.json` (the cookie is never stored there; it is only saved to `fanbox_cookie.txt` if you tick "Remember").
+
+> On Linux, install tkinter first if needed: `sudo apt install python3-tk`
+
+## Command line usage
 
 Log in to FANBOX in your browser first, then:
 
@@ -54,6 +74,7 @@ python fanbox_sync.py u00 -o D:/fanbox
 | `--browser` | Which browser to read the login from (see below). Default `chrome`; change it with the environment variable `FANBOX_BROWSER` |
 | `--cookie-db` | Path to a browser's cookie database (only needed for a non-default browser profile) |
 | `--lang` | Interface language: `auto` (follow system, default) / `zh` (Traditional Chinese) / `en`. Can also be set with `FANBOX_LANG` |
+| `--rebuild-pages` | Rebuild the HTML pages from already-downloaded data (no network) |
 | `--version` | Show the version |
 
 ### Login source (`--browser`)
@@ -76,8 +97,10 @@ If the browser can't be read, the script falls back to `FANBOX_SESSID` / `fanbox
 
 ```
 fanbox_u00/
+├── index.html                          # List of all posts — open this in your browser
 ├── _state.json                         # Download record (used to spot new / updated posts)
 └── 2026-12-01_1234567_Post title/
+    ├── post.html                       # Offline page, laid out like the post on FANBOX
     ├── post.md                         # Post text, images inline in original order
     ├── post.json                       # Raw API data
     ├── 000_cover.jpeg
@@ -88,6 +111,12 @@ fanbox_u00/
 - Posts you can't access are shown with 🔒 and skipped; if you start supporting that tier, the next run downloads them automatically
 - If you stop supporting a creator, files you've already downloaded are not deleted
 - If **every** post suddenly shows 🔒, your login has most likely expired. Log in again in your browser
+
+## Offline pages
+
+After every run, `index.html` in each creator's folder is updated. Open it in any browser to browse your backup: a searchable grid of posts (locked posts are shown greyed out and link to FANBOX), and for each post a page with the cover, title, date, plan, tags, text formatting, images, attachments and video embeds, plus newer / older navigation. Pages work offline; only video embeds need internet.
+
+Already downloaded posts with an older version? Run `python fanbox_sync.py u00 --rebuild-pages` (or the GUI's "Rebuild pages" button) to generate pages for them without downloading anything.
 
 ## Scheduling
 
