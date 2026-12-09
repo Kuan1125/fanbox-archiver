@@ -1,0 +1,4 @@
+requests>=2.28
+browser-cookie3>=0.19
+# 選用：模擬 Chrome 連線，較不容易被 Cloudflare 擋下
+curl_cffi>=0.7

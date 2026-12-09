@@ -1,0 +1,21 @@
+# 登入憑證 —— 絕對不要上傳
+fanbox_cookie.txt
+*.cookie
+.env
+
+# 下載內容與下載紀錄
+fanbox_*/
+downloads/
+_state.json
+*.part
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 系統檔
+.DS_Store
+Thumbs.db
+desktop.ini
